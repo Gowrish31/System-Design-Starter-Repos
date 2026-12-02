@@ -250,3 +250,29 @@ incident-retrieval-repair/
 ├── README.md                      ← this file — update with your decisions
 └── package.json                   ← npm scripts — do not edit
 ```
+
+---
+
+## Retrieval-Model Decisions
+
+### Decision 1: Native `vector(1536)` embedding storage with an HNSW ANN index
+Spec said: Each incident's text is split into chunks, each chunk is embedded into a 1,536-dimension vector using pgvector, and similar past incidents are retrieved on every incident open via cosine similarity.
+Schema decided: Enabled `CREATE EXTENSION IF NOT EXISTS vector;`, changed `incident_chunks.embedding` from `TEXT` to `vector(1536) NOT NULL`, and added `CREATE INDEX idx_incident_chunks_embedding ON incident_chunks USING hnsw (embedding vector_cosine_ops);`.
+Reason: Storing embeddings as plain `TEXT` prevents PostgreSQL from enforcing dimensionality, computing cosine distance (`<=>`), or building an ANN index. Using `vector(1536) NOT NULL` guarantees every stored chunk has a valid fixed-dimension vector, and the HNSW index avoids a full table scan over all stored chunks whenever a responder opens an incident.
+
+### Decision 2: `BIGINT NOT NULL` foreign key with explicit `ON DELETE CASCADE` and FK B-tree index
+Spec said: `incident_chunks` is derived retrieval data whose authoritative source of truth is `incidents`, and a chunk has no meaning without its parent incident.
+Schema decided: Changed `incident_chunks.id` to `BIGSERIAL PRIMARY KEY`, changed `incident_chunks.incident_id` to `BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE`, and added `CREATE INDEX idx_incident_chunks_incident_id ON incident_chunks (incident_id);`.
+Reason: `incidents.id` is `BIGSERIAL` (`bigint`), so the FK must also be `BIGINT` to prevent type mismatches and 32-bit ID exhaustion. Because chunks are derived data, `ON DELETE CASCADE` ensures deleting an incident automatically removes its chunks rather than blocking the delete or leaving orphan vectors that cite deleted records. The B-tree index on `incident_id` keeps cascade deletes and per-incident re-embedding lookups fast.
+
+### Decision 3: Denormalised filter-metadata columns (`team_id`, `severity`) on `incident_chunks`
+Spec said: Hybrid retrieval searches chunks by vector similarity while filtering on relational metadata (`team_id` and `severity`) in a single query.
+Schema decided: Added `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` directly to `incident_chunks` (alongside `chunk_text TEXT NOT NULL` and `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`).
+Reason: Copying `team_id` and `severity` onto each chunk is an access-pattern-driven denormalisation that lets hybrid similarity queries filter by team and severity directly on `incident_chunks` without joining back to `incidents` on every candidate row. Marking both `NOT NULL` ensures filter columns are never silently missing during retrieval (while requiring updates to propagate if an incident's team or severity changes).
+
+## Rejected Shape
+
+### Shape: Single `incidents.embedding TEXT` column bolted onto `incidents`
+What it was: `ALTER TABLE incidents ADD COLUMN embedding TEXT;` — storing a single text-encoded embedding directly on the `incidents` row instead of per-chunk vectors in `incident_chunks`.
+Why rejected: Incidents contain long, multi-paragraph descriptions covering symptoms, timeline, root cause, and resolution. Forcing an entire incident into one column breaks the one-to-many chunking model and also stores the vector as unindexable `TEXT` on the authoritative table.
+What would break: **Chunking and retrieval granularity failure.** Long incident descriptions can exceed the embedding model's input token limit (silently truncating resolution details at the end of the text), and compressing multiple distinct paragraphs into one vector averages out their meaning ("semantic dilution"). As a result, similarity search cannot match a specific symptom or resolution paragraph accurately and either misses relevant past incidents or surfaces noisy, low-relevance matches to the assistant.
